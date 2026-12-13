@@ -22,3 +22,20 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+
+# Runtime databases, uploaded data, and backups
+server/*.db
+server/*.db-*
+server/*.sqlite
+server/*.sqlite3
+server/backups/
+server/users.json
+server/routing-db.json
+server/cv-db.json
+server/image-hash-db.json
+
+# Environment files and secrets
+.env
+.env.*
+!.env.example
