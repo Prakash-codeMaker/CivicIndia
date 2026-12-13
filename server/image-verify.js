@@ -15,13 +15,28 @@ const uploadLimiter = rateLimit({
 });
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 8 * 1024 * 1024, files: 6, fields: 10, parts: 20 },
+  limits: {
+    fileSize: MAX_FILE_SIZE,
+    files: 6,
+    fields: 10,
+    fieldSize: 4096,
+    fieldNameSize: 100,
+    parts: 20,
+  },
 });
 const DB_PATH = path.join(process.cwd(), 'server', 'image-hash-db.json');
 const VERIFY_GPS_THRESHOLD_M = parseFloat(process.env.VERIFY_GPS_THRESHOLD_M || '500');
 const ELA_THRESHOLD = parseFloat(process.env.VERIFY_ELA_THRESHOLD || '35');
 const HAMMING_THRESHOLD = parseInt(process.env.VERIFY_HAMMING_THRESHOLD || '5', 10);
-const MAX_FILE_SIZE = parseInt(process.env.VERIFY_MAX_FILE_SIZE || (12 * 1024 * 1024).toString(), 10);
+const MAX_FILE_SIZE = 8 * 1024 * 1024;
+const MAX_INPUT_PIXELS = 25_000_000;
+const MAX_ANALYSIS_EDGE = 1024;
+const ALLOWED_IMAGE_FORMATS = new Set(['jpeg', 'png', 'webp', 'heif', 'heif-sequence', 'avif', 'tiff']);
+
+const createSafeImage = (buffer) => sharp(buffer, {
+  limitInputPixels: MAX_INPUT_PIXELS,
+  failOn: 'error',
+});
 
 const readDB = () => {
   try {
@@ -41,7 +56,12 @@ const writeDB = (arr) => {
 
 // Simple average hash using sharp-resized greyscale
 const averageHash = async (buffer) => {
-  const small = await sharp(buffer).resize(8, 8, { fit: 'fill' }).grayscale().raw().toBuffer();
+  const small = await createSafeImage(buffer)
+    .resize(8, 8, { fit: 'fill' })
+    .greyscale()
+    .toColourspace('b-w')
+    .raw()
+    .toBuffer();
   let total = 0;
   const lum = [];
   for (let i = 0; i < small.length; i++) {
@@ -61,22 +81,51 @@ const hammingDistance = (a, b) => {
 
 const computeELA = async (buffer) => {
   try {
-    const img = sharp(buffer);
-    const metadata = await img.metadata();
-    const low = await img.jpeg({ quality: 85 }).toBuffer();
-    const lowImg = sharp(low);
-    const orig = await img.raw().toBuffer();
-    const lowRaw = await lowImg.raw().toBuffer();
-    if (!orig || !lowRaw || orig.length !== lowRaw.length) return null;
-    let totalDiff = 0;
-    for (let i = 0; i < orig.length; i += 3) {
-      const r = Math.abs(orig[i] - lowRaw[i]);
-      const g = Math.abs(orig[i+1] - lowRaw[i+1]);
-      const b = Math.abs(orig[i+2] - lowRaw[i+2]);
-      totalDiff += (r+g+b)/3;
+    // Compare bounded samples, not full-resolution decoded buffers. This prevents a
+    // small compressed image from expanding into an unbounded ELA allocation.
+    const resizeOptions = {
+      width: MAX_ANALYSIS_EDGE,
+      height: MAX_ANALYSIS_EDGE,
+      fit: 'inside',
+      withoutEnlargement: true,
+    };
+
+    const original = await createSafeImage(buffer)
+      .resize(resizeOptions)
+      .toColourspace('srgb')
+      .removeAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+
+    const recompressed = await createSafeImage(buffer)
+      .resize(resizeOptions)
+      .jpeg({ quality: 85 })
+      .toBuffer();
+
+    const recompressedRaw = await createSafeImage(recompressed)
+      .toColourspace('srgb')
+      .removeAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+
+    if (
+      !original.data.length ||
+      original.info.width !== recompressedRaw.info.width ||
+      original.info.height !== recompressedRaw.info.height ||
+      original.info.channels !== 3 ||
+      recompressedRaw.info.channels !== 3 ||
+      original.data.length !== recompressedRaw.data.length
+    ) {
+      return null;
     }
-    const avgDiff = totalDiff / (orig.length/3);
-    return { avgDiff };
+
+    let totalDiff = 0;
+    for (let i = 0; i < original.data.length; i += 1) {
+      totalDiff += Math.abs(original.data[i] - recompressedRaw.data[i]);
+    }
+
+    const avgDiff = totalDiff / original.data.length;
+    return { avgDiff, sampleWidth: original.info.width, sampleHeight: original.info.height };
   } catch (e) {
     console.warn('ELA failed', e);
     return null;
@@ -148,10 +197,25 @@ app.post('/verify', uploadLimiter, upload.array('photos', 6), async (req, res) =
       // ensure buffer decodes as an image and get metadata
       let metadata = null;
       try {
-        const img = sharp(buf);
+        const img = createSafeImage(buf);
         metadata = await img.metadata();
-        fileChecks.push({ name: 'format', ok: !!metadata.format, info: { format: metadata.format } });
-        if (!metadata.format) { ok = false; reason = 'bad-format'; }
+        const pixelCount = (metadata.width || 0) * (metadata.height || 0);
+        const allowedFormat = ALLOWED_IMAGE_FORMATS.has(metadata.format);
+        const withinPixelLimit = pixelCount > 0 && pixelCount <= MAX_INPUT_PIXELS;
+
+        fileChecks.push({
+          name: 'format',
+          ok: !!metadata.format && allowedFormat,
+          info: { format: metadata.format || null, allowed: [...ALLOWED_IMAGE_FORMATS] },
+        });
+        fileChecks.push({
+          name: 'pixel-limit',
+          ok: withinPixelLimit,
+          info: { width: metadata.width || null, height: metadata.height || null, pixels: pixelCount, maxPixels: MAX_INPUT_PIXELS },
+        });
+
+        if (!allowedFormat) { ok = false; reason = 'unsupported-format'; }
+        else if (!withinPixelLimit) { ok = false; reason = 'too-many-pixels'; }
       } catch (e) {
         fileChecks.push({ name: 'format', ok: false, info: { error: String(e) } });
         ok = false; reason = 'bad-format';
@@ -160,6 +224,11 @@ app.post('/verify', uploadLimiter, upload.array('photos', 6), async (req, res) =
       // perceptual hash + duplicate check
       let hash = null;
       try {
+        if (!metadata || !ALLOWED_IMAGE_FORMATS.has(metadata.format) ||
+            !metadata.width || !metadata.height ||
+            metadata.width * metadata.height > MAX_INPUT_PIXELS) {
+          throw new Error('Image exceeds supported decoding limits');
+        }
         hash = await averageHash(buf);
         let duplicate = false;
         for (const h of db) {
@@ -175,6 +244,11 @@ app.post('/verify', uploadLimiter, upload.array('photos', 6), async (req, res) =
       // ELA check
       let ela = null;
       try {
+        if (!metadata || !ALLOWED_IMAGE_FORMATS.has(metadata.format) ||
+            !metadata.width || !metadata.height ||
+            metadata.width * metadata.height > MAX_INPUT_PIXELS) {
+          throw new Error('Image exceeds supported decoding limits');
+        }
         ela = await computeELA(buf);
         const elaOk = !(ela && ela.avgDiff && ela.avgDiff > ELA_THRESHOLD);
         fileChecks.push({ name: 'ela', ok: elaOk, info: { ela } });
@@ -185,6 +259,11 @@ app.post('/verify', uploadLimiter, upload.array('photos', 6), async (req, res) =
 
       // EXIF GPS checks (if present) against reportedLocation
       try {
+        if (!metadata || !ALLOWED_IMAGE_FORMATS.has(metadata.format) ||
+            !metadata.width || !metadata.height ||
+            metadata.width * metadata.height > MAX_INPUT_PIXELS) {
+          throw new Error('Image exceeds supported metadata limits');
+        }
         const exif = await exifr.parse(buf, { gps: true });
         const gps = (exif && exif.latitude && exif.longitude) ? { lat: exif.latitude, lon: exif.longitude } : null;
         fileChecks.push({ name: 'exif', ok: !!gps, info: { gps } });
