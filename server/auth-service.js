@@ -1,4 +1,5 @@
 import express from 'express';
+import rateLimit from 'express-rate-limit';
 import crypto from 'node:crypto';
 import { promisify } from 'node:util';
 import { getDatabase } from './database.js';
@@ -9,6 +10,13 @@ app.use(express.json({ limit: '100kb' }));
 const SESSION_TIMEOUT = 60 * 60 * 1000;
 const PASSWORD_MIN_LENGTH = 12;
 const scryptAsync = promisify(crypto.scrypt);
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many authentication attempts. Try again later.' }
+});
 
 const generateToken = () => crypto.randomBytes(32).toString('hex');
 
@@ -83,7 +91,7 @@ app.get('/', (req, res) => {
   res.json({ ok: true, service: 'auth', status: 'running' });
 });
 
-app.post('/auth/register', async (req, res) => {
+app.post('/auth/register', authLimiter, async (req, res) => {
   try {
     const { email, password, name, phone } = req.body || {};
     if (typeof email !== 'string' || typeof password !== 'string' || !email.trim()) {
@@ -112,11 +120,14 @@ app.post('/auth/register', async (req, res) => {
   }
 });
 
-app.post('/auth/login', async (req, res) => {
+app.post('/auth/login', authLimiter, async (req, res) => {
   try {
     const { email, password } = req.body || {};
     if (typeof email !== 'string' || typeof password !== 'string' || !email.trim()) {
       return res.status(400).json({ error: 'Email and password required' });
+    }
+    if (Buffer.byteLength(password, 'utf8') > 1024) {
+      return res.status(400).json({ error: 'Password must be no more than 1024 bytes' });
     }
 
     const db = await getDatabase();
