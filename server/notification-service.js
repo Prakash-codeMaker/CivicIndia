@@ -118,7 +118,11 @@ app.post('/notifications/send', authenticate, requireRole('admin', 'department_a
       }
     }
 
-    await db.logAudit(userId, 'NOTIFICATION_SENT', 'notification', notificationId, { type, channels });
+    await db.logAudit(req.userId, 'NOTIFICATION_SENT', 'notification', notificationId, {
+      targetUserId: userId,
+      type,
+      channels: notificationChannels,
+    });
 
     res.json({ ok: true, notificationId, results });
   } catch (error) {
