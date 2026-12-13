@@ -10,11 +10,15 @@ View your app in AI Studio: https://ai.studio/apps/drive/1baB43pTn925YKlggB9PxQE
 
 ## Run Locally
 
-**Prerequisites:**  Node.js
-
+**Prerequisites:** Node.js
 
 1. Install dependencies:
    `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
+2. Run the app:
    `npm run dev`
+
+The current chat widget uses local QA and does not require a Gemini API key.
+If you add a Gemini integration, keep the key on a server-side service and never
+place it in a `VITE_*` variable, browser bundle, or committed file. Use a
+server-side secret manager/environment variable and an authenticated backend
+endpoint.

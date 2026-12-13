@@ -1,28 +1,9 @@
 import React, { useState } from 'react';
-import { GoogleGenAI } from "@google/genai";
 import { useRouter } from '../routing/RouterContext';
 import { useUser } from '@clerk/clerk-react';
 import { addReport } from '../lib/reportStore';
-import imageVerification, { readExif, computeELA, averageHash, hammingDistance } from '../lib/imageVerification';
+import { readExif, computeELA, averageHash, hammingDistance } from '../lib/imageVerification';
 // AiIssueBot removed from report form UI per design decision
-
-const getAiClient = () => {
-  // Prefer Vite-style env var VITE_GEMINI_API_KEY in the browser, fallback to process.env for SSR
-  const viteKey = (typeof import.meta !== 'undefined' && (import.meta as any).env && (import.meta as any).env.VITE_GEMINI_API_KEY) || undefined;
-  const procKey = (typeof process !== 'undefined' && (process as any).env && (process as any).env.API_KEY) || undefined;
-  const apiKey = viteKey || procKey;
-  if (!apiKey || apiKey === 'YOUR_GEMINI_API_KEY') {
-    // eslint-disable-next-line no-console
-    console.warn('Gemini API key not configured. Set VITE_GEMINI_API_KEY in your .env to enable AI image verification.');
-    return null;
-  }
-  try {
-    return new GoogleGenAI({ apiKey });
-  } catch (err) {
-    console.error('Failed to initialize AI client', err);
-    return null;
-  }
-};
 
 const issueTypes = [
   'Water Issues',
@@ -38,18 +19,6 @@ interface FormErrors {
   description?: string;
   photo?: string;
 }
-
-const fileToGenerativePart = async (file: File) => {
-  const base64EncodedDataPromise = new Promise<string>((resolve) => {
-    const reader = new FileReader();
-    reader.onloadend = () => resolve((reader.result as string).split(',')[1]);
-    reader.readAsDataURL(file);
-  });
-  return {
-    inlineData: { data: await base64EncodedDataPromise, mimeType: file.type },
-  };
-};
-
 
 const ReportIssue: React.FC = () => {
   const [issueType, setIssueType] = useState('');
@@ -91,161 +60,88 @@ const ReportIssue: React.FC = () => {
   }, []);
 
 
-  const processImagesWithAI = async (imageFiles: File[]) => {
+    const processImagesWithAI = async (imageFiles: File[]) => {
     if (!imageFiles || imageFiles.length === 0) return;
-
-    const ai = getAiClient();
-    if (!ai) {
-      console.warn('AI client not available, skipping AI processing.');
-      setImageVerificationStatus('idle');
-      setImageVerificationFeedback('AI features are not configured. To enable image verification provide VITE_GEMINI_API_KEY.');
-      return;
-    }
 
     setIsProcessingAI(true);
     setImageVerificationStatus('verifying');
-    setImageVerificationFeedback('');
+    setImageVerificationFeedback('Running local metadata, duplicate, and image-consistency checks only.');
     setSuggestedTags([]);
 
-    // Quick client-side pre-checks: type & size
-    for (const f of imageFiles) {
-      if (!f.type.startsWith('image/')) {
-        setImageVerificationStatus('rejected');
-        setImageVerificationFeedback('One of the files is not an image. Please upload PNG/JPG/GIF.');
-        setIsProcessingAI(false);
-        return;
-      }
-      if (f.size > 12 * 1024 * 1024) {
-        setImageVerificationStatus('rejected');
-        setImageVerificationFeedback('One of the images is too large (max 12MB).');
-        setIsProcessingAI(false);
-        return;
-      }
-    }
-
     try {
-      // Try server-side verification first
-      let serverResults = null;
-      try {
-        const form = new FormData();
-        for (const f of imageFiles) form.append('photos', f);
-        form.append('reportedLocation', location || '');
-        const resp = await fetch('/verify', { method: 'POST', body: form });
-        if (resp.ok) serverResults = await resp.json();
-      } catch (e) {
-        // server not available, continue with local checks
+      const allowedTypes = new Set(['image/jpeg', 'image/png', 'image/webp']);
+      for (const file of imageFiles) {
+        if (!allowedTypes.has(file.type)) {
+          setImageVerificationStatus('rejected');
+          setImageVerificationFeedback('Upload a JPEG, PNG, or WebP image.');
+          return;
+        }
+        if (file.size > 8 * 1024 * 1024) {
+          setImageVerificationStatus('rejected');
+          setImageVerificationFeedback('Each image must be 8 MB or smaller.');
+          return;
+        }
       }
 
-      if (serverResults && Array.isArray(serverResults.results)) {
-        // interpret detailed per-file checks
-        for (const r of serverResults.results) {
-          if (!r.ok) {
-            // build a helpful message from checks
-            const failingChecks = (r.checks || []).filter((c: any) => !c.ok).map((c: any) => c.name).join(', ');
-            const reason = r.reason || 'failed';
+      // These checks are advisory client-side heuristics, not proof of authenticity.
+      const exifResults = await Promise.all(imageFiles.map(file => readExif(file)));
+      const now = Date.now();
+      for (const exif of exifResults) {
+        const capturedAt = (exif as any)?.DateTimeOriginal || (exif as any)?.CreateDate;
+        if (capturedAt) {
+          const timestamp = new Date(capturedAt).getTime();
+          if (Number.isFinite(timestamp) && Math.abs(now - timestamp) > 24 * 60 * 60 * 1000) {
             setImageVerificationStatus('rejected');
-            setImageVerificationFeedback(`Server verification failed: ${reason}${failingChecks ? ' (' + failingChecks + ')' : ''}`);
-            return;
-          }
-        }
-      } else {
-        // Local fallback: EXIF recency, duplicate aHash, and ELA
-        const exifResults = await Promise.all(imageFiles.map(f => readExif(f)));
-        const now = Date.now();
-        for (const exif of exifResults) {
-          const d = (exif as any)?.DateTimeOriginal;
-          if (d) {
-            const dt = new Date(d).getTime();
-            if (isFinite(dt) && Math.abs(now - dt) > 24 * 3600 * 1000) {
-              setImageVerificationStatus('rejected');
-              setImageVerificationFeedback('Photo appears older than 24 hours.');
-              return;
-            }
-          }
-        }
-
-        const hashes = await Promise.all(imageFiles.map(f => averageHash(f)));
-        const db = JSON.parse(localStorage.getItem('image-hash-db') || '[]');
-        for (const h of hashes) {
-          for (const existing of db) {
-            if (hammingDistance(h, existing) <= 5) {
-              setImageVerificationStatus('rejected');
-              setImageVerificationFeedback('This image appears to be a duplicate of an earlier submission.');
-              return;
-            }
-          }
-        }
-
-        const elas = await Promise.all(imageFiles.map(f => computeELA(f)));
-        for (const ela of elas) {
-          if (ela && ela.avgDiff && ela.avgDiff > 35) {
-            setImageVerificationStatus('rejected');
-            setImageVerificationFeedback('Image ELA indicates possible manipulation.');
+            setImageVerificationFeedback('Photo metadata is older than 24 hours. Please upload a recent photo.');
             return;
           }
         }
       }
 
-      // AI-based verification
-      const imageParts = await Promise.all(imageFiles.map(fileToGenerativePart));
-      const prompt = `
-            Analyze the following image(s) of a potential civic issue.
-            1. Verify if the image appears to be a genuine photograph of a real-world scene and depicts a legitimate civic issue (e.g., pothole, garbage, broken infrastructure, etc.). It should not be a meme, cartoon, screenshot of a game, or irrelevant photo.
-            2. Identify the main subjects and provide 3-5 relevant one-word or two-word tags.
-
-            Respond with a single JSON object in the following format, and nothing else:
-            {
-              "is_verified": boolean,
-              "reason": "A brief explanation for your verification decision.",
-              "tags": ["tag1", "tag2", "tag3"]
-            }
-          `;
-
-      const response = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: { parts: [...imageParts, { text: prompt }] },
-      });
-
-      let aiResponse: any = null;
+      const hashes = await Promise.all(imageFiles.map(file => averageHash(file)));
+      let existingHashes: string[] = [];
       try {
-        const jsonString = response.text.replace(/```json\n|```/g, '').trim();
-        aiResponse = JSON.parse(jsonString);
-      } catch (e) {
-        console.error('Failed to parse AI JSON response:', response.text, e);
-        throw new Error('AI response was not valid JSON.');
+        const stored = JSON.parse(localStorage.getItem('image-hash-db') || '[]');
+        if (Array.isArray(stored)) existingHashes = stored.filter((value): value is string => typeof value === 'string');
+      } catch {
+        existingHashes = [];
       }
 
-      if (aiResponse?.is_verified) {
-        setImageVerificationStatus('verified');
-        setImageVerificationFeedback(aiResponse.reason || 'Image looks legitimate.');
-      } else {
-        setImageVerificationStatus('rejected');
-        setImageVerificationFeedback(aiResponse?.reason || 'Image does not seem to be a valid civic issue.');
+      for (const hash of hashes) {
+        if (existingHashes.some(existing => hammingDistance(hash, existing) <= 5)) {
+          setImageVerificationStatus('rejected');
+          setImageVerificationFeedback('This image resembles an image previously checked in this browser.');
+          return;
+        }
       }
 
-      const tags = aiResponse?.tags || [];
-      setSuggestedTags(prev => [...new Set([...prev, ...tags])]);
+      const elaResults = await Promise.all(imageFiles.map(file => computeELA(file)));
+      for (const ela of elaResults) {
+        if (ela && Number.isFinite(ela.avgDiff) && ela.avgDiff > 35) {
+          setImageVerificationStatus('rejected');
+          setImageVerificationFeedback('The image consistency heuristic flagged possible editing. A human reviewer should verify it.');
+          return;
+        }
+      }
 
-      // Save local hashes
       try {
-        const newHashes = await Promise.all(imageFiles.map(f => averageHash(f)));
-        const dbLocal = JSON.parse(localStorage.getItem('image-hash-db') || '[]');
-        const merged = [...dbLocal, ...newHashes];
-        localStorage.setItem('image-hash-db', JSON.stringify(merged.slice(-500)));
-      } catch (e) {
-        // ignore
+        localStorage.setItem('image-hash-db', JSON.stringify([...existingHashes, ...hashes].slice(-500)));
+      } catch {
+        // Local duplicate history is best-effort only.
       }
+
+      setImageVerificationStatus('verified');
+      setImageVerificationFeedback('Basic local checks passed. This does not prove the photo is genuine; reports may still be reviewed.');
     } catch (error) {
-      console.error('Error processing images with AI:', error);
-      setImageVerificationStatus('rejected');
-      setImageVerificationFeedback('Could not verify the image. Please try another one.');
+      console.warn('Local image screening unavailable:', error);
+      setImageVerificationStatus('idle');
+      setImageVerificationFeedback('Local screening could not complete. The report can still be reviewed by a person.');
     } finally {
       setIsProcessingAI(false);
     }
   };
 
-
-  const handlePhotoChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+const handlePhotoChange = (event: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(event.target.files || []) as File[];
     if (files.length > 0) {
       const newPhotos = [...photos, ...files];
@@ -314,50 +210,30 @@ const ReportIssue: React.FC = () => {
     }
   };
 
-  const suggestIssueType = async () => {
-    if (!description && photos.length === 0) return;
-
-    const ai = getAiClient();
-    if (!ai) {
-        console.warn("AI client not available, skipping AI type suggestion.");
-        setErrors(prev => ({ ...prev, issueType: 'Please select an issue type manually.' }));
-        return;
+    const suggestIssueType = async () => {
+    const text = description.toLowerCase();
+    if (!text.trim()) {
+      setErrors(prev => ({ ...prev, issueType: 'Add a short description to get a local category suggestion.' }));
+      return;
     }
 
     setIsSuggestingType(true);
-    setErrors(prev => {
-        const { issueType, ...rest } = prev;
-        return rest;
-    });
-
-    try {
-        const imageParts = await Promise.all(photos.map(fileToGenerativePart));
-        const promptParts = [
-            { text: `Based on the following description and/or images, suggest the best issue category. The available categories are: ${issueTypes.join(', ')}. Please return only the single most relevant category name from this list, with no other text or punctuation.\n\nDescription: "${description}"` },
-            ...imageParts,
-        ];
-
-        const response = await ai.models.generateContent({
-            model: 'gemini-2.5-flash',
-            contents: { parts: promptParts }
-        });
-
-        const suggestedType = response.text.trim();
-
-        if (issueTypes.includes(suggestedType)) {
-            setIssueType(suggestedType);
-        } else {
-            console.warn("AI suggested an invalid issue type:", suggestedType);
-            setErrors(prev => ({ ...prev, issueType: 'AI suggestion failed. Please select one.' }));
-        }
-    } catch (error) {
-        console.error("Error suggesting issue type:", error);
-        setErrors(prev => ({ ...prev, issueType: 'AI suggestion failed. Please select one.' }));
-    } finally {
-        setIsSuggestingType(false);
+    const keywordMap: Array<[string, string[]]> = [
+      ['Water Issues', ['water', 'leak', 'drain', 'flood', 'pipe', 'sewage']],
+      ['Sanitation', ['garbage', 'waste', 'trash', 'rubbish', 'dump', 'cleaning']],
+      ['Infrastructure', ['pothole', 'road', 'bridge', 'streetlight', 'lamp', 'footpath', 'sidewalk']],
+      ['Emergency', ['fire', 'accident', 'hazard', 'collapse', 'urgent', 'injury']],
+    ];
+    const match = keywordMap.find(([, keywords]) => keywords.some(keyword => text.includes(keyword)));
+    if (match) {
+      setIssueType(match[0]);
+      setErrors(prev => ({ ...prev, issueType: undefined }));
+    } else {
+      setErrors(prev => ({ ...prev, issueType: 'No confident local suggestion. Please select a category manually.' }));
     }
+    setIsSuggestingType(false);
   };
-  
+
   const handleConfirmSubmit = () => {
     (async () => {
       setIsConfirming(false);
@@ -554,10 +430,9 @@ const ReportIssue: React.FC = () => {
                <label className="block text-sm font-medium text-gray-300">
                 Upload Photos
               </label>
-                       {/* Show whether AI-based verification is available */}
-                       {(!getAiClient()) && (
-                         <div className="mt-2 p-2 rounded-md text-xs bg-yellow-500/10 text-yellow-300 border border-yellow-500/20">AI image verification is not configured. Uploads will still be accepted but may not be auto-verified.</div>
-                       )}
+                       <div className="mt-2 p-2 rounded-md text-xs bg-yellow-500/10 text-yellow-300 border border-yellow-500/20">
+                         AI verification is disabled in the browser. Local checks are advisory only and do not establish image authenticity.
+                       </div>
               {photoPreviews.length > 0 && (
                   <div className="mt-2 grid grid-cols-3 gap-4">
                       {photoPreviews.map((preview, index) => (
@@ -586,7 +461,7 @@ const ReportIssue: React.FC = () => {
                     <p className="pl-1">or drag and drop</p>
                   </div>
                   <p className="text-xs text-gray-500">
-                    PNG, JPG, GIF up to 10MB
+                    JPEG, PNG, WebP up to 8MB
                   </p>
                 </div>
               </div>
@@ -614,7 +489,7 @@ const ReportIssue: React.FC = () => {
                       <div>
                           <p className="font-semibold">
                               {imageVerificationStatus === 'verifying' ? 'Verifying Image...' :
-                              imageVerificationStatus === 'verified' ? 'Image Verified' :
+                              imageVerificationStatus === 'verified' ? 'Basic Checks Passed' :
                               imageVerificationStatus === 'rejected' ? 'Verification Failed' :
                               'AI Verification'}
                           </p>
@@ -627,7 +502,7 @@ const ReportIssue: React.FC = () => {
              {/* AI Suggested Tags */}
             {(isProcessingAI || suggestedTags.length > 0) && (
               <div>
-                <h3 className="text-sm font-medium text-gray-300">AI Suggested Tags</h3>
+                <h3 className="text-sm font-medium text-gray-300">Suggested Tags</h3>
                 {isProcessingAI && imageVerificationStatus !== 'verifying' && (
                     <div className="mt-2 text-sm text-gray-500 flex items-center">
                          <svg className="animate-spin -ml-1 mr-3 h-5 w-5 text-glow-blue" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
