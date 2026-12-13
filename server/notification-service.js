@@ -8,22 +8,20 @@ app.use(express.json({ limit: '100kb' }));
 // Mock notification providers (replace with actual services in production)
 const sendEmail = async (to, subject, body) => {
   // In production, use services like SendGrid, AWS SES, etc.
-  console.log(`[EMAIL] To: ${to}, Subject: ${subject}`);
-  console.log(body);
+  // Do not write recipient addresses, subjects, or message bodies to application logs.
+  console.info('[EMAIL] mock notification provider invoked');
   return { success: true };
 };
 
 const sendSMS = async (to, message) => {
   // In production, use services like Twilio, AWS SNS, etc.
-  console.log(`[SMS] To: ${to}`);
-  console.log(message);
+  console.info('[SMS] mock notification provider invoked');
   return { success: true };
 };
 
 const sendWhatsApp = async (to, message) => {
   // In production, use WhatsApp Business API or services like Twilio
-  console.log(`[WHATSAPP] To: ${to}`);
-  console.log(message);
+  console.info('[WHATSAPP] mock notification provider invoked');
   return { success: true };
 };
 
