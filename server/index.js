@@ -10,18 +10,20 @@ const WORKFLOW_PORT = process.env.WORKFLOW_SERVICE_PORT || 5190;
 async function startServices() {
   try {
     // Start auth service
-    authService.listen(AUTH_PORT, () => {
-      console.log(`✅ Auth service listening on http://localhost:${AUTH_PORT}`);
+    const host = process.env.SERVICE_HOST || '127.0.0.1';
+
+    // These internal services bind to loopback by default. Set SERVICE_HOST explicitly
+    // only when a protected reverse proxy / private network is configured.
+    authService.listen(AUTH_PORT, host, () => {
+      console.log(`✅ Auth service listening on ${host}:${AUTH_PORT}`);
     });
 
-    // Start notification service
-    notificationService.listen(NOTIFICATION_PORT, () => {
-      console.log(`✅ Notification service listening on http://localhost:${NOTIFICATION_PORT}`);
+    notificationService.listen(NOTIFICATION_PORT, host, () => {
+      console.log(`✅ Notification service listening on ${host}:${NOTIFICATION_PORT}`);
     });
 
-    // Start workflow service
-    workflowService.listen(WORKFLOW_PORT, () => {
-      console.log(`✅ Workflow service listening on http://localhost:${WORKFLOW_PORT}`);
+    workflowService.listen(WORKFLOW_PORT, host, () => {
+      console.log(`✅ Workflow service listening on ${host}:${WORKFLOW_PORT}`);
     });
 
     console.log('\n🎉 All services started successfully!\n');
