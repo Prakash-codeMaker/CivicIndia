@@ -1,5 +1,6 @@
 import express from 'express';
 import { getDatabase } from './database.js';
+import { authenticate, requireRole } from './auth-service.js';
 
 const app = express();
 app.use(express.json({ limit: '100kb' }));
@@ -39,13 +40,25 @@ const createNotification = async (userId, type, title, message, metadata = {}) =
   return id;
 };
 
+// Enforce ownership or same-department authorization before reading/changing user notifications.
+const canAccessUser = async (db, requesterId, targetUserId) => {
+  if (requesterId === targetUserId) return true;
+  const actors = await db.query('SELECT role, department_id FROM users WHERE id = ?', [requesterId]);
+  if (actors.length === 0) return false;
+  const actor = actors[0];
+  if (actor.role === 'admin') return true;
+  if (!['department_admin', 'department_head'].includes(actor.role) || !actor.department_id) return false;
+  const targets = await db.query('SELECT department_id FROM users WHERE id = ?', [targetUserId]);
+  return targets.length > 0 && targets[0].department_id === actor.department_id;
+};
+
 // Health check endpoint
 app.get('/', (req, res) => {
   res.json({ ok: true, service: 'notification', status: 'running', port: process.env.NOTIFICATION_SERVICE_PORT || 5180 });
 });
 
 // Send notification based on user preferences
-app.post('/notifications/send', async (req, res) => {
+app.post('/notifications/send', authenticate, requireRole('admin', 'department_admin', 'department_head'), async (req, res) => {
   try {
     const { userId, type, title, message, channels = [] } = req.body;
     
@@ -62,6 +75,9 @@ app.post('/notifications/send', async (req, res) => {
     }
 
     const user = users[0];
+    if (req.userRole !== 'admin' && req.userDepartmentId !== user.department_id) {
+      return res.status(403).json({ error: 'Forbidden for this department' });
+    }
     const notificationId = await createNotification(userId, type, title, message);
     
     // Determine channels based on notification type and user preferences
@@ -112,13 +128,16 @@ app.post('/notifications/send', async (req, res) => {
 });
 
 // Get notifications for user
-app.get('/notifications/:userId', async (req, res) => {
+app.get('/notifications/:userId', authenticate, async (req, res) => {
   try {
     const { userId } = req.params;
     const { limit = 50, offset = 0, unreadOnly = false } = req.query;
 
     const db = await getDatabase();
-    
+    if (!(await canAccessUser(db, req.userId, userId))) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+
     let query = 'SELECT * FROM notifications WHERE user_id = ?';
     const params = [userId];
 
@@ -139,13 +158,17 @@ app.get('/notifications/:userId', async (req, res) => {
 });
 
 // Mark notification as read
-app.post('/notifications/:id/read', async (req, res) => {
+app.post('/notifications/:id/read', authenticate, async (req, res) => {
   try {
     const { id } = req.params;
     const db = await getDatabase();
-    
-    await db.run('UPDATE notifications SET read = 1 WHERE id = ?', [id]);
+    const notifications = await db.query('SELECT user_id FROM notifications WHERE id = ?', [id]);
+    if (notifications.length === 0) return res.status(404).json({ error: 'Notification not found' });
+    if (!(await canAccessUser(db, req.userId, notifications[0].user_id))) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
 
+    await db.run('UPDATE notifications SET read = 1 WHERE id = ? AND user_id = ?', [id, notifications[0].user_id]);
     res.json({ ok: true });
   } catch (error) {
     console.error('Mark notification read error:', error);
@@ -154,13 +177,15 @@ app.post('/notifications/:id/read', async (req, res) => {
 });
 
 // Mark all notifications as read for user
-app.post('/notifications/:userId/read-all', async (req, res) => {
+app.post('/notifications/:userId/read-all', authenticate, async (req, res) => {
   try {
     const { userId } = req.params;
     const db = await getDatabase();
-    
-    await db.run('UPDATE notifications SET read = 1 WHERE user_id = ?', [userId]);
+    if (!(await canAccessUser(db, req.userId, userId))) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
 
+    await db.run('UPDATE notifications SET read = 1 WHERE user_id = ?', [userId]);
     res.json({ ok: true });
   } catch (error) {
     console.error('Mark all read error:', error);
@@ -169,13 +194,16 @@ app.post('/notifications/:userId/read-all', async (req, res) => {
 });
 
 // Get notification count for user
-app.get('/notifications/:userId/count', async (req, res) => {
+app.get('/notifications/:userId/count', authenticate, async (req, res) => {
   try {
     const { userId } = req.params;
     const { unreadOnly = true } = req.query;
 
     const db = await getDatabase();
-    
+    if (!(await canAccessUser(db, req.userId, userId))) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+
     let query = 'SELECT COUNT(*) as count FROM notifications WHERE user_id = ?';
     const params = [userId];
 
@@ -194,13 +222,17 @@ app.get('/notifications/:userId/count', async (req, res) => {
 });
 
 // Delete notification
-app.delete('/notifications/:id', async (req, res) => {
+app.delete('/notifications/:id', authenticate, async (req, res) => {
   try {
     const { id } = req.params;
     const db = await getDatabase();
-    
-    await db.run('DELETE FROM notifications WHERE id = ?', [id]);
+    const notifications = await db.query('SELECT user_id FROM notifications WHERE id = ?', [id]);
+    if (notifications.length === 0) return res.status(404).json({ error: 'Notification not found' });
+    if (!(await canAccessUser(db, req.userId, notifications[0].user_id))) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
 
+    await db.run('DELETE FROM notifications WHERE id = ? AND user_id = ?', [id, notifications[0].user_id]);
     res.json({ ok: true });
   } catch (error) {
     console.error('Delete notification error:', error);
@@ -213,7 +245,7 @@ const isMainModule = import.meta.url === `file://${process.argv[1]}` || import.m
 
 if (isMainModule) {
   const port = process.env.NOTIFICATION_SERVICE_PORT || 5180;
-  app.listen(port, () => console.log(`Notification service listening on http://localhost:${port}`));
+  app.listen(port, process.env.SERVICE_HOST || '127.0.0.1', () => console.log(`Notification service listening on ${process.env.SERVICE_HOST || '127.0.0.1'}:${port}`));
 }
 
 export default app;
