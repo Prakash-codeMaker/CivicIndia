@@ -1,12 +1,22 @@
 import express from 'express';
 import multer from 'multer';
+import rateLimit from 'express-rate-limit';
 import fs from 'fs';
 import path from 'path';
 import sharp from 'sharp';
 import exifr from 'exifr';
 
 const app = express();
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 12 * 1024 * 1024 } });
+const uploadLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 8 * 1024 * 1024, files: 6, fields: 10, parts: 20 },
+});
 const DB_PATH = path.join(process.cwd(), 'server', 'image-hash-db.json');
 const VERIFY_GPS_THRESHOLD_M = parseFloat(process.env.VERIFY_GPS_THRESHOLD_M || '500');
 const ELA_THRESHOLD = parseFloat(process.env.VERIFY_ELA_THRESHOLD || '35');
@@ -112,7 +122,7 @@ const geocodeReportedLocation = async (text) => {
   return null;
 };
 
-app.post('/verify', upload.array('photos', 6), async (req, res) => {
+app.post('/verify', uploadLimiter, upload.array('photos', 6), async (req, res) => {
   try {
     const files = req.files || [];
     if (!files.length) return res.status(400).json({ error: 'No files' });
@@ -211,4 +221,6 @@ app.post('/verify', upload.array('photos', 6), async (req, res) => {
 });
 
 const port = process.env.PORT || 5123;
-app.listen(port, () => console.log('Image verify server listening on', port));
+app.listen(port, process.env.SERVICE_HOST || '127.0.0.1', () => {
+  console.log('Image verify server listening on', process.env.SERVICE_HOST || '127.0.0.1', port);
+});
