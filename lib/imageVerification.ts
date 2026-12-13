@@ -60,7 +60,9 @@ export const computeELA = async (file: File) => {
       resizeHeight: 1024,
       resizeQuality: 'medium',
     });
-    const canvas = new OffscreenCanvas(imgBitmap.width, imgBitmap.height);
+    const sampleWidth = imgBitmap.width;
+    const sampleHeight = imgBitmap.height;
+    const canvas = new OffscreenCanvas(sampleWidth, sampleHeight);
     const ctx = canvas.getContext('2d');
     if (!ctx) {
       imgBitmap.close();
@@ -70,7 +72,7 @@ export const computeELA = async (file: File) => {
     imgBitmap.close();
     const blobLow: Blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.85 });
     const imgLow = await createImageBitmap(blobLow);
-    const canvas2 = new OffscreenCanvas(imgBitmap.width, imgBitmap.height);
+    const canvas2 = new OffscreenCanvas(sampleWidth, sampleHeight);
     const ctx2 = canvas2.getContext('2d');
     if (!ctx2) {
       imgLow.close();
