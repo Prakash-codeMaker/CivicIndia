@@ -25,6 +25,13 @@ jobs:
       - name: Install locked dependencies
         run: npm ci
 
+      - name: Summarize dependency advisories
+        shell: bash
+        run: |
+          npm audit --json > .npm-audit.json || true
+          node -e "const a=require('./.npm-audit.json'); const vs=Object.values(a.vulnerabilities||{}); console.log(JSON.stringify({metadata:a.metadata?.vulnerabilities, advisories:vs.map(v=>({name:v.name,severity:v.severity,isDirect:v.isDirect,range:v.range,fixAvailable:v.fixAvailable,via:(v.via||[]).map(x=>typeof x==='string'?x:{title:x.title,url:x.url,range:x.range})}))},null,2))"
+          rm -f .npm-audit.json
+
       - name: Build frontend
         run: npm run build
 
