@@ -1,17 +1,10 @@
 import express from 'express';
 import { getDatabase } from './database.js';
+import { authenticate, requireRole } from './auth-service.js';
 
 const app = express();
 app.use(express.json({ limit: '200kb' }));
 
-// Mock authenticate middleware for workflow service (in production, import from auth-service)
-const authenticate = async (req, res, next) => {
-  // In production, this would verify the session
-  // For now, we'll allow requests through
-  const userId = req.headers['x-user-id'] || 'system';
-  req.userId = userId;
-  next();
-};
 
 // Health check endpoint
 app.get('/', (req, res) => {
@@ -19,7 +12,7 @@ app.get('/', (req, res) => {
 });
 
 // Bulk assign reports to department
-app.post('/workflows/bulk-assign', authenticate, async (req, res) => {
+app.post('/workflows/bulk-assign', authenticate, requireRole('admin', 'department_admin', 'department_head'), async (req, res) => {
   try {
     const { reportIds, departmentId, assignedTo, dueDays = 7 } = req.body;
     
@@ -28,6 +21,9 @@ app.post('/workflows/bulk-assign', authenticate, async (req, res) => {
     }
     if (!departmentId) {
       return res.status(400).json({ error: 'departmentId required' });
+    }
+    if (req.userRole !== 'admin' && req.userDepartmentId !== departmentId) {
+      return res.status(403).json({ error: 'Forbidden for this department' });
     }
 
     const db = await getDatabase();
@@ -97,9 +93,12 @@ app.post('/workflows/send-template', async (req, res) => {
 });
 
 // Department performance dashboard
-app.get('/workflows/dashboard/:departmentId', async (req, res) => {
+app.get('/workflows/dashboard/:departmentId', authenticate, requireRole('admin', 'department_admin', 'department_head'), async (req, res) => {
   try {
     const { departmentId } = req.params;
+    if (req.userRole !== 'admin' && req.userDepartmentId !== departmentId) {
+      return res.status(403).json({ error: 'Forbidden for this department' });
+    }
     const db = await getDatabase();
 
     // Get all assignments for department
@@ -148,7 +147,7 @@ app.get('/workflows/dashboard/:departmentId', async (req, res) => {
 });
 
 // Check for SLA breaches and send alerts
-app.post('/workflows/check-sla', async (req, res) => {
+app.post('/workflows/check-sla', authenticate, requireRole('admin'), async (req, res) => {
   try {
     const db = await getDatabase();
     
@@ -186,13 +185,18 @@ app.post('/workflows/check-sla', async (req, res) => {
 });
 
 // Update assignment status
-app.post('/workflows/assignments/:id/update', authenticate, async (req, res) => {
+app.post('/workflows/assignments/:id/update', authenticate, requireRole('admin', 'department_admin', 'department_head'), async (req, res) => {
   try {
     const { id } = req.params;
     const { status, notes } = req.body;
     
     const db = await getDatabase();
-    
+    const assignments = await db.query('SELECT department_id FROM assignments WHERE id = ?', [id]);
+    if (assignments.length === 0) return res.status(404).json({ error: 'Assignment not found' });
+    if (req.userRole !== 'admin' && req.userDepartmentId !== assignments[0].department_id) {
+      return res.status(403).json({ error: 'Forbidden for this department' });
+    }
+
     const updateFields = [];
     const params = [];
     
@@ -232,7 +236,7 @@ const isMainModule = import.meta.url === `file://${process.argv[1]}` || import.m
 
 if (isMainModule) {
   const port = process.env.WORKFLOW_SERVICE_PORT || 5190;
-  app.listen(port, () => console.log(`Workflow service listening on http://localhost:${port}`));
+  app.listen(port, process.env.SERVICE_HOST || '127.0.0.1', () => console.log(`Workflow service listening on ${process.env.SERVICE_HOST || '127.0.0.1'}:${port}`));
 }
 
 export default app;
