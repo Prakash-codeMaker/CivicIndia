@@ -110,13 +110,25 @@ app.post('/workflows/send-template', authenticate, requireRole('admin', 'departm
     }
 
     const db = await getDatabase();
-    const reports = await db.query('SELECT id FROM reports WHERE id = ?', [reportId]);
+    const reports = await db.query('SELECT id, user_id FROM reports WHERE id = ?', [reportId]);
     if (reports.length === 0) return res.status(404).json({ error: 'Report not found' });
+    if (reports[0].user_id !== userId) {
+      return res.status(400).json({ error: 'The notification recipient must own the report' });
+    }
 
     const users = await db.query('SELECT id, department_id FROM users WHERE id = ?', [userId]);
     if (users.length === 0) return res.status(404).json({ error: 'User not found' });
-    if (req.userRole !== 'admin' && req.userDepartmentId !== users[0].department_id) {
-      return res.status(403).json({ error: 'Forbidden for this department' });
+    if (req.userRole !== 'admin') {
+      if (req.userDepartmentId !== users[0].department_id) {
+        return res.status(403).json({ error: 'Forbidden for this department' });
+      }
+      const assignments = await db.query(
+        'SELECT id FROM assignments WHERE report_id = ? AND department_id = ? LIMIT 1',
+        [reportId, req.userDepartmentId]
+      );
+      if (assignments.length === 0) {
+        return res.status(403).json({ error: 'Report is not assigned to your department' });
+      }
     }
 
     let message = templates[templateType];
