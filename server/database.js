@@ -67,6 +67,7 @@ class Database {
         email TEXT UNIQUE NOT NULL,
         name TEXT,
         phone TEXT,
+        password_hash TEXT,
         role TEXT DEFAULT 'citizen',
         department_id TEXT,
         is_verified BOOLEAN DEFAULT 0,
@@ -74,6 +75,13 @@ class Database {
         updated_at INTEGER NOT NULL
       )
     `);
+
+    // Backward-compatible migration for existing databases.
+    this.db.run('ALTER TABLE users ADD COLUMN password_hash TEXT', (err) => {
+      if (err && !String(err.message || '').includes('duplicate column name')) {
+        console.error('Users password_hash migration failed:', err);
+      }
+    });
 
     // Sessions table
     this.db.run(`
