@@ -1,5 +1,6 @@
 import express from 'express';
 import multer from 'multer';
+import { authenticate } from './auth-service.js';
 import rateLimit from 'express-rate-limit';
 import fs from 'fs';
 import path from 'path';
@@ -171,7 +172,7 @@ const geocodeReportedLocation = async (text) => {
   return null;
 };
 
-app.post('/verify', uploadLimiter, upload.array('photos', 6), async (req, res) => {
+app.post('/verify', authenticate, uploadLimiter, upload.array('photos', 6), async (req, res) => {
   try {
     const files = req.files || [];
     if (!files.length) return res.status(400).json({ error: 'No files' });
