@@ -1,6 +1,5 @@
-import React, { useState } from 'react';
+import React from 'react';
 import GovernmentAuth from '../components/GovernmentAuth';
-import GovernmentDashboard from '../components/GovernmentDashboard';
 
 interface AuthData {
   email: string;
@@ -11,19 +10,9 @@ interface AuthData {
 }
 
 const GovernmentPortal: React.FC = () => {
-  const [isAuthenticated, setIsAuthenticated] = useState(false);
-  const [authData, setAuthData] = useState<AuthData | null>(null);
-
-  const handleAuthSuccess = (data: AuthData) => {
-    setAuthData(data);
-    setIsAuthenticated(true);
-  };
-
-  if (!isAuthenticated) {
-    return <GovernmentAuth onAuthSuccess={handleAuthSuccess} />;
-  }
-
-  return <GovernmentDashboard userRole={authData?.role as 'Admin' | 'Department Head' | 'Field Worker'} />;
+  // Authentication is intentionally unavailable until the server-verified
+  // government identity and trusted role-provisioning provider is implemented.
+  return <GovernmentAuth />;
 };
 
 export default GovernmentPortal;
