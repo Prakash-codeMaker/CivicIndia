@@ -46,3 +46,6 @@ jobs:
             echo "Checking $file"
             node --check "$file"
           done
+
+      - name: Runtime-import image verification module
+        run: node --input-type=module -e "await import('./server/image-verify.js'); console.log('Image verification module loaded')"
