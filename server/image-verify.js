@@ -6,6 +6,12 @@ import fs from 'fs';
 import path from 'path';
 import sharp from 'sharp';
 import exifr from 'exifr';
+import { fileURLToPath } from 'node:url';
+
+const MAX_FILE_SIZE = 8 * 1024 * 1024;
+const MAX_INPUT_PIXELS = 25_000_000;
+const MAX_ANALYSIS_EDGE = 1024;
+const ALLOWED_IMAGE_FORMATS = new Set(['jpeg', 'png', 'webp', 'heif', 'heif-sequence', 'avif', 'tiff']);
 
 const app = express();
 const uploadLimiter = rateLimit({
@@ -29,11 +35,6 @@ const DB_PATH = path.join(process.cwd(), 'server', 'image-hash-db.json');
 const VERIFY_GPS_THRESHOLD_M = parseFloat(process.env.VERIFY_GPS_THRESHOLD_M || '500');
 const ELA_THRESHOLD = parseFloat(process.env.VERIFY_ELA_THRESHOLD || '35');
 const HAMMING_THRESHOLD = parseInt(process.env.VERIFY_HAMMING_THRESHOLD || '5', 10);
-const MAX_FILE_SIZE = 8 * 1024 * 1024;
-const MAX_INPUT_PIXELS = 25_000_000;
-const MAX_ANALYSIS_EDGE = 1024;
-const ALLOWED_IMAGE_FORMATS = new Set(['jpeg', 'png', 'webp', 'heif', 'heif-sequence', 'avif', 'tiff']);
-
 const createSafeImage = (buffer) => sharp(buffer, {
   limitInputPixels: MAX_INPUT_PIXELS,
   failOn: 'error',
@@ -301,6 +302,12 @@ app.post('/verify', authenticate, uploadLimiter, upload.array('photos', 6), asyn
 });
 
 const port = process.env.PORT || 5123;
-app.listen(port, process.env.SERVICE_HOST || '127.0.0.1', () => {
-  console.log('Image verify server listening on', process.env.SERVICE_HOST || '127.0.0.1', port);
-});
+const __filename = fileURLToPath(import.meta.url);
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  const host = process.env.SERVICE_HOST || '127.0.0.1';
+  app.listen(port, host, () => {
+    console.log('Image verify server listening on', host, port);
+  });
+}
+
+export { app };
