@@ -1,146 +1,133 @@
-const express = require('express');
-const multer = require('multer');
-const fetch = require('node-fetch');
-const fs = require('fs');
-const path = require('path');
+import express from 'express';
+import multer from 'multer';
+import rateLimit from 'express-rate-limit';
+import fs from 'node:fs';
+import path from 'node:path';
+import sharp from 'sharp';
+import * as exifr from 'exifr';
+import { fileURLToPath } from 'node:url';
+import { authenticate, requireRole } from './auth-service.js';
 
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } });
+const app = express();
+app.use(express.json({ limit: '32kb' }));
+
+const MAX_FILE_SIZE = 8 * 1024 * 1024;
+const MAX_INPUT_PIXELS = 25_000_000;
+const ALLOWED_FORMATS = new Set(['jpeg', 'png', 'webp', 'heif', 'avif', 'tiff']);
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_FILE_SIZE, files: 6, fields: 5, fieldSize: 4096, fieldNameSize: 100, parts: 15 },
+});
+const analyzeLimiter = rateLimit({ windowMs: 60_000, max: 15, standardHeaders: true, legacyHeaders: false });
+const compareLimiter = rateLimit({ windowMs: 60_000, max: 5, standardHeaders: true, legacyHeaders: false });
 const DB_PATH = path.join(process.cwd(), 'server', 'cv-db.json');
 
 const readDB = () => {
-  try { return JSON.parse(fs.readFileSync(DB_PATH, 'utf8') || '[]'); } catch (e) { return []; }
+  try {
+    const value = JSON.parse(fs.readFileSync(DB_PATH, 'utf8') || '[]');
+    return Array.isArray(value) ? value : [];
+  } catch {
+    return [];
+  }
 };
 const writeDB = (arr) => {
-  try { fs.writeFileSync(DB_PATH, JSON.stringify(arr.slice(-2000), null, 2), 'utf8'); } catch (e) { console.error('cv-db write failed', e); }
+  fs.writeFileSync(DB_PATH, JSON.stringify(arr.slice(-2000), null, 2), 'utf8');
 };
 
-// Mock object detector — replace with real model call (TensorFlow, ONNX, or provider API)
+const safeSharp = buffer => sharp(buffer, { limitInputPixels: MAX_INPUT_PIXELS, failOn: 'error' });
+
+// Mock detector only: this is a size-based placeholder, not a real computer-vision model.
 const detectObjects = async (buffer) => {
-  // Very small heuristic: size-based fake detections
   const size = buffer.length || 0;
   const detections = [];
-  if (size > 200000) {
+  if (size > 200_000) {
     detections.push({ label: 'pothole', confidence: 0.82 });
     detections.push({ label: 'debris', confidence: 0.45 });
-  } else if (size > 40000) {
+  } else if (size > 40_000) {
     detections.push({ label: 'graffiti', confidence: 0.7 });
   } else {
     detections.push({ label: 'street-light', confidence: 0.4 });
   }
-
-  // Severity heuristic: confidence-weighted and size
-  const severity = Math.min(1, detections.reduce((s, d) => s + d.confidence, 0) / 2 + (size > 200000 ? 0.1 : 0));
+  const severity = Math.min(1, detections.reduce((sum, item) => sum + item.confidence, 0) / 2 + (size > 200_000 ? 0.1 : 0));
   return { detections, severity };
 };
 
-// Try to extract EXIF GPS using optional exifr
 const tryExif = async (buffer) => {
   try {
-    const mod = await import('exifr');
-    const exif = await (mod && mod.parse ? mod.parse(buffer, { gps: true }) : null);
+    const exif = await exifr.parse(buffer, { gps: true });
     if (!exif) return null;
     return { lat: exif.latitude, lon: exif.longitude, date: exif.DateTimeOriginal || exif.CreateDate };
-  } catch (e) {
+  } catch {
     return null;
   }
 };
 
-const app = express();
-app.use(express.json({ limit: '200kb' }));
-
-// Analyze uploaded images (multipart) or accept JSON with imageUrls
-app.post('/analyze', upload.array('photos', 6), async (req, res) => {
+app.post('/analyze', authenticate, analyzeLimiter, upload.array('photos', 6), async (req, res) => {
   try {
-    const results = [];
     const files = req.files || [];
+    if (!files.length) return res.status(400).json({ ok: false, error: 'Upload image files; remote image URLs are not accepted.' });
 
-    // If JSON imageUrls provided, fetch them
-    if ((!files || files.length === 0) && req.body && Array.isArray(req.body.imageUrls)) {
-      for (const u of req.body.imageUrls) {
-        try {
-          const f = await fetch(u);
-          const buf = Buffer.from(await f.arrayBuffer());
-          files.push({ buffer: buf, originalname: path.basename(u) });
-        } catch (e) {
-          // skip
-        }
+    const results = [];
+    for (const file of files) {
+      const buffer = file.buffer;
+      const metadata = await safeSharp(buffer).metadata();
+      const pixels = (metadata.width || 0) * (metadata.height || 0);
+      if (!ALLOWED_FORMATS.has(metadata.format) || !pixels || pixels > MAX_INPUT_PIXELS) {
+        results.push({ ok: false, name: path.basename(file.originalname || 'upload'), error: 'Unsupported image format or dimensions.' });
+        continue;
       }
-    }
 
-    for (const f of files) {
-      const buf = f.buffer;
-      const obj = await detectObjects(buf);
-      const exif = await tryExif(buf).catch(() => null);
-      const item = {
-        name: f.originalname || 'upload',
-        detections: obj.detections,
-        severity: obj.severity,
+      const detected = await detectObjects(buffer);
+      const exif = await tryExif(buffer);
+      results.push({
+        ok: true,
+        name: path.basename(file.originalname || 'upload'),
+        detections: detected.detections,
+        severity: detected.severity,
         exif,
-      };
-      results.push(item);
+      });
     }
 
-    // persist a short history for batch processing later
+    // Persist only non-sensitive analysis output; EXIF may contain precise location metadata.
     const db = readDB();
-    db.push({ id: Date.now(), timestamp: new Date().toISOString(), results });
+    db.push({
+      id: Date.now(),
+      timestamp: new Date().toISOString(),
+      results: results.map(item => ({
+        ok: item.ok,
+        name: item.name,
+        detections: item.detections,
+        severity: item.severity,
+        error: item.error,
+      })),
+    });
     writeDB(db);
-
     return res.json({ ok: true, results });
-  } catch (e) {
-    console.error('cv analyze error', e);
+  } catch (error) {
+    console.error('cv analyze error', error);
     return res.status(500).json({ ok: false, error: 'internal' });
   }
 });
 
-// Batch endpoint: process historical images (placeholder)
-app.post('/batch-process', async (req, res) => {
-  // In production, this would dequeue stored images and run the detector at scale.
-  return res.json({ ok: true, message: 'Batch processing is a placeholder in this scaffold.' });
+// Face matching is deliberately disabled: pixel similarity is not identity verification.
+app.post('/compare-faces', authenticate, compareLimiter, (req, res) => {
+  return res.status(501).json({
+    ok: false,
+    error: 'Identity comparison is unavailable until a validated identity-verification provider is configured.',
+  });
+});
+
+app.post('/batch-process', authenticate, requireRole('admin'), (req, res) => {
+  return res.status(501).json({ ok: false, message: 'Batch processing is not configured.' });
 });
 
 const port = process.env.CV_SERVICE_PORT || 5130;
-if (require.main === module) {
-  app.listen(port, () => console.log(`CV service listening on http://localhost:${port}`));
+const __filename = fileURLToPath(import.meta.url);
+if (process.argv[1] === __filename) {
+  app.listen(port, process.env.SERVICE_HOST || '127.0.0.1', () => {
+    console.log(`CV service listening on ${process.env.SERVICE_HOST || '127.0.0.1'}:${port}`);
+  });
 }
 
-module.exports = { app, detectObjects, tryExif };
-
-// Simple face-compare endpoint: accepts two files and returns a similarity score [0..1]
-app.post('/compare-faces', upload.fields([{ name: 'idImage', maxCount: 1 }, { name: 'liveImage', maxCount: 1 }]), async (req, res) => {
-  try {
-    const sharp = require('sharp');
-    const files = req.files || {};
-    const idFile = files.idImage && files.idImage[0] ? files.idImage[0].buffer : null;
-    const liveFile = files.liveImage && files.liveImage[0] ? files.liveImage[0].buffer : null;
-    if (!idFile || !liveFile) return res.status(400).json({ ok: false, error: 'missing files' });
-
-    // Resize to greyscale 64x64 and get raw pixels
-    const imgToRaw = async (buf) => {
-      const img = sharp(buf).resize(64, 64).greyscale().raw();
-      const { data, info } = await img.toBuffer({ resolveWithObject: true });
-      return { data, info };
-    };
-
-    const a = await imgToRaw(idFile);
-    const b = await imgToRaw(liveFile);
-
-    // Compute mean absolute difference normalized to [0..1]
-    let s = 0;
-    for (let i = 0; i < Math.min(a.data.length, b.data.length); i++) {
-      s += Math.abs(a.data[i] - b.data[i]);
-    }
-    const maxDiff = 255 * Math.min(a.data.length, b.data.length);
-    const norm = 1 - (s / maxDiff); // similarity: 1 means identical
-    const score = Math.max(0, Math.min(1, norm));
-
-    // persist a small record
-    const db = readDB();
-    db.push({ id: Date.now(), ts: new Date().toISOString(), score });
-    writeDB(db);
-
-    return res.json({ ok: true, score });
-  } catch (e) {
-    console.error('compare-faces error', e);
-    return res.status(500).json({ ok: false, error: 'internal' });
-  }
-});
+export { app, detectObjects, tryExif };
+export default app;

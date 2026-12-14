@@ -1,31 +1,37 @@
-const express = require('express');
-const fs = require('fs');
-const path = require('path');
+import express from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import rateLimit from 'express-rate-limit';
+import { authenticate } from './auth-service.js';
 
 const DB_PATH = path.join(process.cwd(), 'server', 'users.json');
 
 const readDB = () => {
-  try { return JSON.parse(fs.readFileSync(DB_PATH, 'utf8') || '[]'); } catch (e) { return []; }
+  try {
+    const value = JSON.parse(fs.readFileSync(DB_PATH, 'utf8') || '[]');
+    return Array.isArray(value) ? value : [];
+  } catch {
+    return [];
+  }
 };
 const writeDB = (arr) => {
-  try { fs.writeFileSync(DB_PATH, JSON.stringify(arr.slice(-10000), null, 2), 'utf8'); } catch (e) { console.error('users-db write failed', e); }
+  fs.writeFileSync(DB_PATH, JSON.stringify(arr.slice(-10_000), null, 2), 'utf8');
 };
 
-const computeTrustScore = (user) => {
-  // Simple trust: base + verified levels + historical accuracy
-  let score = 10; // base
+export const computeTrustScore = (user) => {
+  let score = 10;
   if (user.phoneVerified) score += 10;
   if (user.aadhaarVerified) score += 20;
   if (user.inPersonVerified) score += 40;
-  // accuracy: percentage of accepted reports
   const reports = user.reports || [];
-  const accepted = reports.filter(r => r.status === 'resolved' || r.verified === true).length;
-  const accuracy = reports.length ? (accepted / reports.length) : 0.5;
+  const accepted = reports.filter(report => report.status === 'resolved' || report.verified === true).length;
+  const accuracy = reports.length ? accepted / reports.length : 0.5;
   score += Math.round(accuracy * 20);
   return Math.min(100, score);
 };
 
-const assignBadges = (user) => {
+export const assignBadges = (user) => {
   const score = computeTrustScore(user);
   const badges = [];
   if (user.reports && user.reports.length >= 50 && score >= 60) badges.push('Veteran Reporter');
@@ -35,132 +41,83 @@ const assignBadges = (user) => {
 };
 
 const app = express();
-app.use(express.json({ limit: '100kb' }));
+app.use(express.json({ limit: '50kb' }));
+const userLimiter = rateLimit({ windowMs: 60_000, max: 30, standardHeaders: true, legacyHeaders: false });
 
-// Multer for file uploads (ID image + live capture)
-const multer = require('multer');
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
-const sharp = require('sharp');
+const requireSelf = (req, res, id) => {
+  if (typeof id !== 'string' || id !== req.userId) {
+    res.status(403).json({ error: 'You can only access your own user record' });
+    return false;
+  }
+  return true;
+};
 
-// Register or update user
-app.post('/user', (req, res) => {
+app.post('/user', authenticate, userLimiter, (req, res) => {
   const { id, name, phone } = req.body || {};
-  if (!id) return res.status(400).json({ error: 'missing id' });
+  if (!requireSelf(req, res, id)) return;
+  if ((name !== undefined && (typeof name !== 'string' || name.length > 100)) ||
+      (phone !== undefined && (typeof phone !== 'string' || phone.length > 30))) {
+    return res.status(400).json({ error: 'Invalid profile fields' });
+  }
   const db = readDB();
-  let user = db.find(u => u.id === id);
+  let user = db.find(item => item.id === id);
   if (!user) {
     user = { id, name: name || '', phone: phone || '', createdAt: new Date().toISOString(), reports: [] };
     db.push(user);
   } else {
-    user.name = name || user.name;
-    user.phone = phone || user.phone;
+    if (name !== undefined) user.name = name;
+    if (phone !== undefined) user.phone = phone;
   }
   writeDB(db);
-  return res.json({ ok: true, user });
+  return res.json({ ok: true, user: { id: user.id, name: user.name, phone: user.phone } });
 });
 
-// Verification endpoints (mocked)
-app.post('/verify/phone', (req, res) => {
-  const { id } = req.body || {};
-  const db = readDB();
-  const user = db.find(u => u.id === id);
-  if (!user) return res.status(404).json({ error: 'not found' });
-  user.phoneVerified = true;
-  writeDB(db);
-  return res.json({ ok: true });
-});
+// Mock verification is disabled until proof is checked by a real OTP / identity provider.
+for (const route of ['/verify/phone', '/verify/aadhaar', '/verify/inperson', '/verify-id']) {
+  app.post(route, authenticate, userLimiter, (req, res) => {
+    return res.status(503).json({ ok: false, error: 'Verification is not configured; no verification state was changed.' });
+  });
+}
 
-app.post('/verify/aadhaar', (req, res) => {
-  const { id } = req.body || {};
-  const db = readDB();
-  const user = db.find(u => u.id === id);
-  if (!user) return res.status(404).json({ error: 'not found' });
-  user.aadhaarVerified = true;
-  writeDB(db);
-  return res.json({ ok: true });
-});
-
-app.post('/verify/inperson', (req, res) => {
-  const { id } = req.body || {};
-  const db = readDB();
-  const user = db.find(u => u.id === id);
-  if (!user) return res.status(404).json({ error: 'not found' });
-  user.inPersonVerified = true;
-  writeDB(db);
-  return res.json({ ok: true });
-});
-
-// Department member verification: accepts multipart: idImage, liveImage, deptId, userId
-app.post('/verify-id', upload.fields([{ name: 'idImage', maxCount: 1 }, { name: 'liveImage', maxCount: 1 }]), async (req, res) => {
-  try {
-    const { deptId, userId } = req.body || {};
-    const files = req.files || {};
-    const idBuf = files.idImage && files.idImage[0] ? files.idImage[0].buffer : null;
-    const liveBuf = files.liveImage && files.liveImage[0] ? files.liveImage[0].buffer : null;
-    if (!userId || !deptId || !idBuf || !liveBuf) return res.status(400).json({ ok: false, error: 'missing parameters' });
-
-    // Simple local compare reusing sharp: resize greyscale and compute mean absolute difference
-    const toRaw = async (buf) => {
-      const img = sharp(buf).resize(64, 64).greyscale().raw();
-      const { data } = await img.toBuffer({ resolveWithObject: true });
-      return data;
-    };
-    const a = await toRaw(idBuf);
-    const b = await toRaw(liveBuf);
-    let s = 0;
-    for (let i = 0; i < Math.min(a.length, b.length); i++) s += Math.abs(a[i] - b[i]);
-    const maxDiff = 255 * Math.min(a.length, b.length);
-    const similarity = Math.max(0, Math.min(1, 1 - (s / maxDiff)));
-
-    const threshold = 0.55; // loose threshold for scaffold
-    const db = readDB();
-    let user = db.find(u => u.id === userId);
-    if (!user) return res.status(404).json({ ok: false, error: 'user not found' });
-
-    if (similarity >= threshold) {
-      user.deptVerified = true;
-      user.verifiedDept = deptId;
-      user.deptVerifiedAt = new Date().toISOString();
-      writeDB(db);
-      return res.json({ ok: true, verified: true, similarity });
-    } else {
-      return res.json({ ok: true, verified: false, similarity });
-    }
-  } catch (e) {
-    console.error('verify-id error', e);
-    return res.status(500).json({ ok: false, error: 'internal' });
+app.post('/user/:id/report', authenticate, userLimiter, (req, res) => {
+  const { id } = req.params;
+  if (!requireSelf(req, res, id)) return;
+  const { reportId } = req.body || {};
+  if (typeof reportId !== 'string' || !reportId.trim() || reportId.length > 128) {
+    return res.status(400).json({ error: 'Valid reportId required' });
   }
-});
-
-// Add a report record for a user (used to compute accuracy)
-app.post('/user/:id/report', (req, res) => {
-  const id = req.params.id;
-  const { reportId, status, verified } = req.body || {};
   const db = readDB();
-  const user = db.find(u => u.id === id);
+  const user = db.find(item => item.id === id);
   if (!user) return res.status(404).json({ error: 'not found' });
   user.reports = user.reports || [];
-  user.reports.push({ reportId, status: status || 'submitted', verified: !!verified, time: new Date().toISOString() });
+  if (user.reports.some(report => report.reportId === reportId)) {
+    return res.status(409).json({ error: 'Report already recorded' });
+  }
+  // A user cannot set status=resolved or verified=true to inflate their own trust score.
+  user.reports.push({ reportId, status: 'submitted', verified: false, time: new Date().toISOString() });
   writeDB(db);
   return res.json({ ok: true });
 });
 
-// Get user summary including trust score and badges and current limits
-app.get('/user/:id', (req, res) => {
+app.get('/user/:id', authenticate, userLimiter, (req, res) => {
   const id = req.params.id;
+  if (!requireSelf(req, res, id)) return;
   const db = readDB();
-  const user = db.find(u => u.id === id);
+  const user = db.find(item => item.id === id);
   if (!user) return res.status(404).json({ error: 'not found' });
   const score = computeTrustScore(user);
   const badges = assignBadges(user);
-  // progressive limits
   const limit = score > 60 ? 10 : 2;
   return res.json({ ok: true, user: { id: user.id, name: user.name, phone: user.phone, score, badges, limit } });
 });
 
 const port = process.env.USER_SERVICE_PORT || 5150;
-if (require.main === module) {
-  app.listen(port, () => console.log(`User service listening on http://localhost:${port}`));
+const __filename = fileURLToPath(import.meta.url);
+if (process.argv[1] === __filename) {
+  app.listen(port, process.env.SERVICE_HOST || '127.0.0.1', () => {
+    console.log(`User service listening on ${process.env.SERVICE_HOST || '127.0.0.1'}:${port}`);
+  });
 }
 
-module.exports = { app, computeTrustScore, assignBadges };
+export { app };
+export default app;

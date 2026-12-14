@@ -1,17 +1,10 @@
 import express from 'express';
 import { getDatabase } from './database.js';
+import { authenticate, requireRole } from './auth-service.js';
 
 const app = express();
 app.use(express.json({ limit: '200kb' }));
 
-// Mock authenticate middleware for workflow service (in production, import from auth-service)
-const authenticate = async (req, res, next) => {
-  // In production, this would verify the session
-  // For now, we'll allow requests through
-  const userId = req.headers['x-user-id'] || 'system';
-  req.userId = userId;
-  next();
-};
 
 // Health check endpoint
 app.get('/', (req, res) => {
@@ -19,18 +12,53 @@ app.get('/', (req, res) => {
 });
 
 // Bulk assign reports to department
-app.post('/workflows/bulk-assign', authenticate, async (req, res) => {
+app.post('/workflows/bulk-assign', authenticate, requireRole('admin', 'department_admin', 'department_head'), async (req, res) => {
   try {
-    const { reportIds, departmentId, assignedTo, dueDays = 7 } = req.body;
-    
-    if (!reportIds || !Array.isArray(reportIds) || reportIds.length === 0) {
-      return res.status(400).json({ error: 'reportIds array required' });
+    const { reportIds, departmentId, assignedTo, dueDays = 7 } = req.body || {};
+
+    if (
+      !Array.isArray(reportIds) ||
+      reportIds.length === 0 ||
+      reportIds.length > 100 ||
+      reportIds.some(id => typeof id !== 'string' || !id.trim()) ||
+      new Set(reportIds).size !== reportIds.length
+    ) {
+      return res.status(400).json({ error: 'reportIds must contain 1–100 unique non-empty strings' });
     }
-    if (!departmentId) {
+    if (typeof departmentId !== 'string' || !departmentId.trim()) {
       return res.status(400).json({ error: 'departmentId required' });
+    }
+    if (req.userRole !== 'admin' && req.userDepartmentId !== departmentId) {
+      return res.status(403).json({ error: 'Forbidden for this department' });
+    }
+    if (!Number.isInteger(dueDays) || dueDays < 1 || dueDays > 90) {
+      return res.status(400).json({ error: 'dueDays must be an integer between 1 and 90' });
     }
 
     const db = await getDatabase();
+    const placeholders = reportIds.map(() => '?').join(', ');
+    const existingReports = await db.query(
+      `SELECT id FROM reports WHERE id IN (${placeholders})`,
+      reportIds
+    );
+    if (existingReports.length !== reportIds.length) {
+      return res.status(404).json({ error: 'One or more reports were not found' });
+    }
+
+    if (assignedTo !== undefined && assignedTo !== null && assignedTo !== '') {
+      if (typeof assignedTo !== 'string') {
+        return res.status(400).json({ error: 'assignedTo must be a user ID' });
+      }
+      const assignees = await db.query(
+        'SELECT id, department_id FROM users WHERE id = ?',
+        [assignedTo]
+      );
+      if (assignees.length === 0) return res.status(404).json({ error: 'Assignee not found' });
+      if (assignees[0].department_id !== departmentId) {
+        return res.status(400).json({ error: 'Assignee must belong to the selected department' });
+      }
+    }
+
     const dueDate = Date.now() + (dueDays * 24 * 60 * 60 * 1000);
     const results = [];
 
@@ -66,12 +94,41 @@ app.get('/workflows/templates', async (req, res) => {
   res.json({ ok: true, templates });
 });
 
-app.post('/workflows/send-template', async (req, res) => {
+app.post('/workflows/send-template', authenticate, requireRole('admin', 'department_admin', 'department_head'), async (req, res) => {
   try {
-    const { reportId, userId, templateType, customVars = {} } = req.body;
-    
+    const { reportId, userId, templateType, customVars = {} } = req.body || {};
+
+    if (typeof reportId !== 'string' || !reportId.trim() ||
+        typeof userId !== 'string' || !userId.trim()) {
+      return res.status(400).json({ error: 'reportId and userId are required' });
+    }
     if (!templates[templateType]) {
       return res.status(400).json({ error: 'Invalid template type' });
+    }
+    if (!customVars || typeof customVars !== 'object' || Array.isArray(customVars)) {
+      return res.status(400).json({ error: 'customVars must be an object' });
+    }
+
+    const db = await getDatabase();
+    const reports = await db.query('SELECT id, user_id FROM reports WHERE id = ?', [reportId]);
+    if (reports.length === 0) return res.status(404).json({ error: 'Report not found' });
+    if (reports[0].user_id !== userId) {
+      return res.status(400).json({ error: 'The notification recipient must own the report' });
+    }
+
+    const users = await db.query('SELECT id, department_id FROM users WHERE id = ?', [userId]);
+    if (users.length === 0) return res.status(404).json({ error: 'User not found' });
+    if (req.userRole !== 'admin') {
+      if (req.userDepartmentId !== users[0].department_id) {
+        return res.status(403).json({ error: 'Forbidden for this department' });
+      }
+      const assignments = await db.query(
+        'SELECT id FROM assignments WHERE report_id = ? AND department_id = ? LIMIT 1',
+        [reportId, req.userDepartmentId]
+      );
+      if (assignments.length === 0) {
+        return res.status(403).json({ error: 'Report is not assigned to your department' });
+      }
     }
 
     let message = templates[templateType];
@@ -84,7 +141,10 @@ app.post('/workflows/send-template', async (req, res) => {
     };
 
     for (const [key, value] of Object.entries(vars)) {
-      message = message.replace(`{${key}}`, value);
+      const safeValue = typeof value === 'string' || typeof value === 'number'
+        ? String(value).slice(0, 200)
+        : '';
+      message = message.replace(`{${key}}`, safeValue);
     }
 
     // Send notification (use notification service)
@@ -97,9 +157,12 @@ app.post('/workflows/send-template', async (req, res) => {
 });
 
 // Department performance dashboard
-app.get('/workflows/dashboard/:departmentId', async (req, res) => {
+app.get('/workflows/dashboard/:departmentId', authenticate, requireRole('admin', 'department_admin', 'department_head'), async (req, res) => {
   try {
     const { departmentId } = req.params;
+    if (req.userRole !== 'admin' && req.userDepartmentId !== departmentId) {
+      return res.status(403).json({ error: 'Forbidden for this department' });
+    }
     const db = await getDatabase();
 
     // Get all assignments for department
@@ -148,7 +211,7 @@ app.get('/workflows/dashboard/:departmentId', async (req, res) => {
 });
 
 // Check for SLA breaches and send alerts
-app.post('/workflows/check-sla', async (req, res) => {
+app.post('/workflows/check-sla', authenticate, requireRole('admin'), async (req, res) => {
   try {
     const db = await getDatabase();
     
@@ -186,17 +249,26 @@ app.post('/workflows/check-sla', async (req, res) => {
 });
 
 // Update assignment status
-app.post('/workflows/assignments/:id/update', authenticate, async (req, res) => {
+app.post('/workflows/assignments/:id/update', authenticate, requireRole('admin', 'department_admin', 'department_head'), async (req, res) => {
   try {
     const { id } = req.params;
     const { status, notes } = req.body;
     
     const db = await getDatabase();
-    
+    const assignments = await db.query('SELECT department_id FROM assignments WHERE id = ?', [id]);
+    if (assignments.length === 0) return res.status(404).json({ error: 'Assignment not found' });
+    if (req.userRole !== 'admin' && req.userDepartmentId !== assignments[0].department_id) {
+      return res.status(403).json({ error: 'Forbidden for this department' });
+    }
+
     const updateFields = [];
     const params = [];
     
-    if (status) {
+    if (status !== undefined) {
+      const allowedStatuses = new Set(['assigned', 'in_progress', 'resolved', 'escalated', 'reopened', 'cancelled']);
+      if (typeof status !== 'string' || !allowedStatuses.has(status)) {
+        return res.status(400).json({ error: 'Invalid assignment status' });
+      }
       updateFields.push('status = ?');
       params.push(status);
     }
@@ -232,7 +304,7 @@ const isMainModule = import.meta.url === `file://${process.argv[1]}` || import.m
 
 if (isMainModule) {
   const port = process.env.WORKFLOW_SERVICE_PORT || 5190;
-  app.listen(port, () => console.log(`Workflow service listening on http://localhost:${port}`));
+  app.listen(port, process.env.SERVICE_HOST || '127.0.0.1', () => console.log(`Workflow service listening on ${process.env.SERVICE_HOST || '127.0.0.1'}:${port}`));
 }
 
 export default app;
